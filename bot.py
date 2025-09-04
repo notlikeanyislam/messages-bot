@@ -60,7 +60,7 @@ def telegram_webhook():
 def send_welcome(message):
     text = (
         "• أهلاً بك عزيزي في بوت التواصل الخاص بي ❤️\n\n"
-        "- أرسل رسالتك الآن لكي يتم إرسالها إلى مدير البوت وسوف يرد عليك بأقرب وقت. 📢"
+        "- أرسل رسالتك الآن لكي يتم إرسالها إلى صانع البوت وسوف يرد عليك بأقرب وقت. 📢"
     )
     bot.send_message(message.chat.id, text)
 
@@ -95,7 +95,6 @@ def handle_user_message(message):
     bot.send_message(ADMIN_ID, header, reply_markup=kb)
     bot.forward_message(ADMIN_ID, message.chat.id, message.message_id)
 
-    bot.send_message(message.chat.id, "✅ تم إرسال رسالتك إلى المسؤول. شكراً لك!")
 
 # --- Admin messages (deliver to selected user) ---
 @bot.message_handler(
