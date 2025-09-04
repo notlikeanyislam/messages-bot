@@ -1,19 +1,27 @@
+"""
+bot.py - Webhook version (Flask) of the bot with persistent state.json
+- Reads BOT_TOKEN, ADMIN_ID, WEBHOOK_URL from environment.
+- Exposes an HTTPS endpoint for Telegram to POST updates (WEBHOOK_URL must point to it).
+- Use Render Web Service. Start with:
+    gunicorn --bind 0.0.0.0:$PORT bot:app
+"""
 
 import os
 import json
 import logging
 import threading
-import time
-from typing import Dict, Tuple
+from typing import Dict
 
+from flask import Flask, request, abort
 import telebot
 from telebot import types
 
 # ---------- CONFIG (from env) ----------
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 ADMIN_ID_ENV = os.environ.get("ADMIN_ID")
-if not BOT_TOKEN or not ADMIN_ID_ENV:
-    raise SystemExit("ERROR: set BOT_TOKEN and ADMIN_ID environment variables.")
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL")  # e.g. https://your-app.onrender.com/<BOT_TOKEN>
+if not BOT_TOKEN or not ADMIN_ID_ENV or not WEBHOOK_URL:
+    raise SystemExit("ERROR: set BOT_TOKEN, ADMIN_ID and WEBHOOK_URL environment variables.")
 
 try:
     ADMIN_ID = int(ADMIN_ID_ENV)
@@ -28,10 +36,8 @@ STATE_FILE = "state.json"
 _state_lock = threading.Lock()
 
 # In-memory structures (mirrors file)
-# pending_reply: { str(admin_id) : int(target_chat_id) }
 pending_reply: Dict[str, int] = {}
-# forwarded_map: { "admin_id:forwarded_message_id" : original_chat_id }
-forwarded_map: Dict[str, int] = {}
+forwarded_map: Dict[str, int] = {}  # key format: "admin_id:forwarded_message_id" -> original_chat_id
 
 # --- Persistence helpers ---
 def load_state():
@@ -41,20 +47,14 @@ def load_state():
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        # load pending_reply
-        pr = data.get("pending_reply", {})
-        # ensure ints
-        pending_reply = {k: int(v) for k, v in pr.items()}
-        # load forwarded_map
-        fm = data.get("forwarded_map", {})
-        forwarded_map = {k: int(v) for k, v in fm.items()}
-        logging.info("Loaded state: pending_reply=%d forwarded_map=%d",
+        pending_reply = {k: int(v) for k, v in data.get("pending_reply", {}).items()}
+        forwarded_map = {k: int(v) for k, v in data.get("forwarded_map", {}).items()}
+        logging.info("Loaded state.json: pending_reply=%d forwarded_map=%d",
                      len(pending_reply), len(forwarded_map))
     except Exception as e:
         logging.exception("Failed to load state.json: %s", e)
 
 def save_state():
-    # atomic write
     tmp = STATE_FILE + ".tmp"
     with _state_lock:
         data = {
@@ -67,14 +67,12 @@ def save_state():
             os.replace(tmp, STATE_FILE)
         except Exception as e:
             logging.exception("Failed to save state.json: %s", e)
-            # try best-effort write without atomic
             try:
                 with open(STATE_FILE, "w", encoding="utf-8") as f:
                     json.dump(data, f, ensure_ascii=False)
             except Exception:
-                logging.exception("Fallback write also failed.")
+                logging.exception("Fallback write failed.")
 
-# load state at startup
 load_state()
 
 # --- Helpers ---
@@ -121,7 +119,6 @@ def on_callback_query(call: types.CallbackQuery):
             bot.answer_callback_query(call.id, "Bad target id.")
             return
 
-        # set pending reply so the next message admin sends will go to target_chat_id
         with _state_lock:
             pending_reply[str(admin_id)] = target_chat_id
             save_state()
@@ -135,20 +132,15 @@ def on_callback_query(call: types.CallbackQuery):
         bot.answer_callback_query(call.id, "Block action not implemented in this template.")
         return
 
-# --- Receiving messages from users (not admin) ---
-@bot.message_handler(func=lambda m: m.from_user and m.from_user.id != ADMIN_ID, content_types=[
-    'text','photo','audio','document','sticker','video','voice',
-    'location','contact','video_note','animation'
-])
+# --- receiving messages from users (not admin) ---
 def handle_user_message(message: types.Message):
-    # send header
     try:
         header = build_sender_header(message)
         send_header_with_reply_button(ADMIN_ID, message.chat.id, header)
     except Exception:
         logging.exception("Failed to send header to admin.")
 
-    # forward the original message to admin and store mapping
+    # forward original message to admin and store mapping
     try:
         forwarded = bot.forward_message(ADMIN_ID, message.chat.id, message.message_id)
         key = make_fwd_key(ADMIN_ID, forwarded.message_id)
@@ -157,7 +149,7 @@ def handle_user_message(message: types.Message):
             save_state()
     except Exception as e:
         logging.warning("Forward failed (%s). Trying fallback copy.", e)
-        # fallback copy
+        # fallback copy for supported types
         try:
             t = message.content_type
             if t == 'text':
@@ -193,20 +185,6 @@ def handle_user_message(message: types.Message):
     except Exception:
         pass
 
-# --- Admin command to cancel pending reply ---
-@bot.message_handler(commands=['cancel'])
-def cmd_cancel(message: types.Message):
-    uid = message.from_user.id
-    if uid != ADMIN_ID:
-        return
-    with _state_lock:
-        if str(uid) in pending_reply:
-            pending_reply.pop(str(uid), None)
-            save_state()
-            bot.reply_to(message, "Canceled pending reply.")
-        else:
-            bot.reply_to(message, "No pending reply to cancel.")
-
 # --- deliver admin message to user (when replying) ---
 def deliver_message_to_user(from_msg: types.Message, target_chat_id: int):
     t = from_msg.content_type
@@ -240,7 +218,20 @@ def deliver_message_to_user(from_msg: types.Message, target_chat_id: int):
         logging.exception("Failed to deliver admin message to user: %s", e)
         return False, str(e)
 
-# --- Admin message handler (to send replies) ---
+# --- Admin handlers (cancel and reply) ---
+@bot.message_handler(commands=['cancel'])
+def cmd_cancel(message: types.Message):
+    uid = message.from_user.id
+    if uid != ADMIN_ID:
+        return
+    with _state_lock:
+        if str(uid) in pending_reply:
+            pending_reply.pop(str(uid), None)
+            save_state()
+            bot.reply_to(message, "Canceled pending reply.")
+        else:
+            bot.reply_to(message, "No pending reply to cancel.")
+
 @bot.message_handler(func=lambda m: m.from_user and m.from_user.id == ADMIN_ID, content_types=[
     'text','photo','audio','document','sticker','video','voice',
     'location','contact','video_note','animation'
@@ -248,7 +239,7 @@ def deliver_message_to_user(from_msg: types.Message, target_chat_id: int):
 def handle_admin_message(message: types.Message):
     admin_id = message.from_user.id
 
-    # 1) If admin replied to a forwarded message, use mapping
+    # 1) Reply-to-forwarded message mapping
     if message.reply_to_message:
         key = make_fwd_key(admin_id, message.reply_to_message.message_id)
         with _state_lock:
@@ -261,7 +252,7 @@ def handle_admin_message(message: types.Message):
                 bot.reply_to(message, f"⚠️ Failed to send: {err}")
             return
 
-    # 2) Else if there's a pending reply (from Reply button)
+    # 2) Pending reply (Reply button)
     with _state_lock:
         target_chat_id = pending_reply.pop(str(admin_id), None)
         if target_chat_id is not None:
@@ -274,25 +265,51 @@ def handle_admin_message(message: types.Message):
             bot.reply_to(message, f"⚠️ Failed to send: {err}")
         return
 
-    # 3) No target: show help
     bot.reply_to(message, "No target to send to.\n• Click the <b>Reply</b> button in the header above a user's message, OR\n• Reply to a forwarded message and your message will be sent to that user.", parse_mode='HTML')
 
-# --- graceful shutdown handler (optional) ---
-def save_on_exit():
-    try:
-        logging.info("Saving state.json before exit...")
-        save_state()
-    except Exception:
-        pass
+# --- Flask app to accept Telegram updates ---
+app = Flask(__name__)
 
-if __name__ == "__main__":
-    logging.info("Bot started. ADMIN_ID: %s", ADMIN_ID)
+# the path in WEBHOOK_URL should match this route
+@app.route(f"/{BOT_TOKEN}", methods=['POST'])
+def webhook_handler():
+    if request.headers.get('content-type') != 'application/json':
+        abort(403)
     try:
-        bot.infinity_polling(timeout=60, long_polling_timeout=60)
-    except KeyboardInterrupt:
-        save_on_exit()
-        logging.info("Exited by user")
+        json_string = request.get_data().decode('utf-8')
+        update = telebot.types.Update.de_json(json_string)
+        # If incoming update contains a message from a user, call handle_user_message manually
+        # but we pass the update to telebot which will call our registered handlers.
+        bot.process_new_updates([update])
+    except Exception as e:
+        logging.exception("Failed to process incoming update: %s", e)
+        return "OK", 200
+    return "OK", 200
+
+# optional root for quick check
+@app.route("/", methods=['GET'])
+def index():
+    return "Bot webhook running.", 200
+
+# Set webhook with Telegram (called when module is imported)
+def set_webhook():
+    try:
+        bot.remove_webhook()
+        ok = bot.set_webhook(url=WEBHOOK_URL)
+        logging.info("set_webhook result: %s (WEBHOOK_URL=%s)", ok, WEBHOOK_URL)
     except Exception:
-        logging.exception("Unexpected error; saving state and exiting.")
-        save_on_exit()
-        raise
+        logging.exception("Failed to set webhook. Verify WEBHOOK_URL and connectivity.")
+
+# Register a callback so that messages sent by Telegram to the webhook are routed to handlers:
+# telebot will call our handlers defined above via process_new_updates.
+
+# Also: we need to make sure bot doesn't start polling (we rely on webhook)
+# Everything is event-driven by Telegram -> webhook -> bot.process_new_updates
+
+# Load state already called above
+set_webhook()
+
+# Important: If you want to use the bot via polling on local dev, you can add a CLI flag.
+if __name__ == "__main__":
+    # for local testing: run Flask dev server (not for production)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
