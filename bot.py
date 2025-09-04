@@ -1,9 +1,11 @@
 """
-bot.py - Webhook version (Flask) of the bot with persistent state.json
-- Reads BOT_TOKEN, ADMIN_ID, WEBHOOK_URL from environment.
-- Exposes an HTTPS endpoint for Telegram to POST updates (WEBHOOK_URL must point to it).
-- Use Render Web Service. Start with:
-    gunicorn --bind 0.0.0.0:$PORT bot:app
+bot.py - Webhook version with explicit /start handling and better logging.
+Environment variables required:
+  BOT_TOKEN   - Bot token from BotFather
+  ADMIN_ID    - Your numeric Telegram user id (e.g. 123456789)
+  WEBHOOK_URL - Full webhook URL e.g. https://your-app.onrender.com/<BOT_TOKEN>
+
+Start command on Render: gunicorn --bind 0.0.0.0:$PORT bot:app
 """
 
 import os
@@ -29,7 +31,9 @@ except:
     raise SystemExit("ERROR: ADMIN_ID must be an integer (your Telegram numeric id).")
 # ---------------------------------------
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
+
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode='HTML')
 
 STATE_FILE = "state.json"
@@ -43,16 +47,17 @@ forwarded_map: Dict[str, int] = {}  # key format: "admin_id:forwarded_message_id
 def load_state():
     global pending_reply, forwarded_map
     if not os.path.exists(STATE_FILE):
+        logger.info("No state.json found — starting fresh")
         return
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         pending_reply = {k: int(v) for k, v in data.get("pending_reply", {}).items()}
         forwarded_map = {k: int(v) for k, v in data.get("forwarded_map", {}).items()}
-        logging.info("Loaded state.json: pending_reply=%d forwarded_map=%d",
-                     len(pending_reply), len(forwarded_map))
+        logger.info("Loaded state.json: pending_reply=%d forwarded_map=%d",
+                    len(pending_reply), len(forwarded_map))
     except Exception as e:
-        logging.exception("Failed to load state.json: %s", e)
+        logger.exception("Failed to load state.json: %s", e)
 
 def save_state():
     tmp = STATE_FILE + ".tmp"
@@ -66,12 +71,12 @@ def save_state():
                 json.dump(data, f, ensure_ascii=False)
             os.replace(tmp, STATE_FILE)
         except Exception as e:
-            logging.exception("Failed to save state.json: %s", e)
+            logger.exception("Failed atomic save state.json: %s", e)
             try:
                 with open(STATE_FILE, "w", encoding="utf-8") as f:
                     json.dump(data, f, ensure_ascii=False)
             except Exception:
-                logging.exception("Fallback write failed.")
+                logger.exception("Fallback write also failed.")
 
 load_state()
 
@@ -134,21 +139,29 @@ def on_callback_query(call: types.CallbackQuery):
 
 # --- receiving messages from users (not admin) ---
 def handle_user_message(message: types.Message):
+    """Called for any non-admin message (text, photo, etc.). Sends header + forwards content to admin."""
     try:
+        logger.info("handle_user_message: from=%s id=%s type=%s text_preview=%s",
+                    getattr(message.from_user, "username", None),
+                    getattr(message.from_user, "id", None),
+                    message.content_type,
+                    (message.text[:60] if message.content_type == 'text' and message.text else ""))
         header = build_sender_header(message)
+        # send header to admin
         send_header_with_reply_button(ADMIN_ID, message.chat.id, header)
     except Exception:
-        logging.exception("Failed to send header to admin.")
+        logger.exception("Failed to send header to admin.")
 
-    # forward original message to admin and store mapping
+    # attempt to forward original message and store mapping
     try:
         forwarded = bot.forward_message(ADMIN_ID, message.chat.id, message.message_id)
         key = make_fwd_key(ADMIN_ID, forwarded.message_id)
         with _state_lock:
             forwarded_map[key] = message.chat.id
             save_state()
+        logger.info("Forwarded message to admin. forwarded_id=%s mapped_to=%s", forwarded.message_id, message.chat.id)
     except Exception as e:
-        logging.warning("Forward failed (%s). Trying fallback copy.", e)
+        logger.warning("Forward failed (%s). Trying fallback copy.", e)
         # fallback copy for supported types
         try:
             t = message.content_type
@@ -176,8 +189,9 @@ def handle_user_message(message: types.Message):
                 bot.send_video_note(ADMIN_ID, message.video_note.file_id)
             else:
                 bot.send_message(ADMIN_ID, f"Received unsupported type: {t}")
+            logger.info("Fallback copy to admin succeeded for type=%s", t)
         except Exception:
-            logging.exception("Fallback copy failed.")
+            logger.exception("Fallback copy failed.")
 
     # acknowledge the sender
     try:
@@ -215,7 +229,7 @@ def deliver_message_to_user(from_msg: types.Message, target_chat_id: int):
             bot.send_message(target_chat_id, "<Unsupported message type from admin>")
         return True, None
     except Exception as e:
-        logging.exception("Failed to deliver admin message to user: %s", e)
+        logger.exception("Failed to deliver admin message to user: %s", e)
         return False, str(e)
 
 # --- Admin handlers (cancel and reply) ---
@@ -267,26 +281,78 @@ def handle_admin_message(message: types.Message):
 
     bot.reply_to(message, "No target to send to.\n• Click the <b>Reply</b> button in the header above a user's message, OR\n• Reply to a forwarded message and your message will be sent to that user.", parse_mode='HTML')
 
+# --- NEW: explicit /start handler (user) ---
+@bot.message_handler(commands=['start'])
+def cmd_start(message: types.Message):
+    """Send Arabic welcome, notify admin and forward the /start message to admin."""
+    try:
+        # build a safe display name (use @username if available, otherwise first name)
+        u = message.from_user
+        display_name = f"@{u.username}" if u and u.username else (u.first_name or "عزيزي")
+        # escape dangerous HTML characters because bot uses parse_mode='HTML'
+        import html
+        display_name = html.escape(display_name)
+
+        # Your requested message
+        welcome_text = (
+            f"• أهلاً بك عزيزي. ({display_name}) في بوت التواصل الخاص بي ❤️\n\n"
+            "- أرسل رسالتك الآن لكي يتم إرسالها إلى مدير البوت وسوف يرد عليك بأقرب وقت. 📢"
+        )
+
+        # send welcome to user
+        bot.send_message(message.chat.id, welcome_text)
+    except Exception:
+        logger.exception("Failed to send welcome to user.")
+
+    # Also notify admin with header + forward (so admin sees new user)
+    try:
+        logger.info("/start received from user_id=%s username=%s", message.from_user.id, getattr(message.from_user, "username", None))
+        header = build_sender_header(message)
+        send_header_with_reply_button(ADMIN_ID, message.chat.id, header)
+    except Exception:
+        logger.exception("Failed to send start header to admin.")
+
+    # forward the /start message to admin and store mapping (so you can reply)
+    try:
+        forwarded = bot.forward_message(ADMIN_ID, message.chat.id, message.message_id)
+        key = make_fwd_key(ADMIN_ID, forwarded.message_id)
+        with _state_lock:
+            forwarded_map[key] = message.chat.id
+            save_state()
+        logger.info("Forwarded /start to admin; forwarded_id=%s mapped_to=%s", forwarded.message_id, message.chat.id)
+    except Exception as e:
+        logger.warning("Forward of /start failed (%s).", e)
+
+
+# --- Generic handler for other user messages (text, media etc.) ---
+@bot.message_handler(func=lambda m: m.from_user and m.from_user.id != ADMIN_ID, content_types=[
+    'text','photo','audio','document','sticker','video','voice',
+    'location','contact','video_note','animation'
+])
+def generic_user_handler(message: types.Message):
+    # If message is /start, the cmd_start will run instead because of decorator priority.
+    handle_user_message(message)
+
 # --- Flask app to accept Telegram updates ---
 app = Flask(__name__)
 
-# the path in WEBHOOK_URL should match this route
 @app.route(f"/{BOT_TOKEN}", methods=['POST'])
 def webhook_handler():
+    # Telegram sends application/json
     if request.headers.get('content-type') != 'application/json':
         abort(403)
     try:
         json_string = request.get_data().decode('utf-8')
+        logger.debug("Incoming raw update: %s", (json_string[:400] + '...') if len(json_string) > 400 else json_string)
         update = telebot.types.Update.de_json(json_string)
-        # If incoming update contains a message from a user, call handle_user_message manually
-        # but we pass the update to telebot which will call our registered handlers.
+        # Let telebot process and call handlers
         bot.process_new_updates([update])
     except Exception as e:
-        logging.exception("Failed to process incoming update: %s", e)
+        logger.exception("Failed to process incoming update: %s", e)
+        # still return 200 so Telegram stops retrying quickly, but check logs
         return "OK", 200
     return "OK", 200
 
-# optional root for quick check
 @app.route("/", methods=['GET'])
 def index():
     return "Bot webhook running.", 200
@@ -296,20 +362,13 @@ def set_webhook():
     try:
         bot.remove_webhook()
         ok = bot.set_webhook(url=WEBHOOK_URL)
-        logging.info("set_webhook result: %s (WEBHOOK_URL=%s)", ok, WEBHOOK_URL)
+        logger.info("set_webhook result: %s (WEBHOOK_URL=%s)", ok, WEBHOOK_URL)
     except Exception:
-        logging.exception("Failed to set webhook. Verify WEBHOOK_URL and connectivity.")
+        logger.exception("Failed to set webhook. Verify WEBHOOK_URL and connectivity.")
 
-# Register a callback so that messages sent by Telegram to the webhook are routed to handlers:
-# telebot will call our handlers defined above via process_new_updates.
-
-# Also: we need to make sure bot doesn't start polling (we rely on webhook)
-# Everything is event-driven by Telegram -> webhook -> bot.process_new_updates
-
-# Load state already called above
+# set webhook now
 set_webhook()
 
-# Important: If you want to use the bot via polling on local dev, you can add a CLI flag.
 if __name__ == "__main__":
-    # for local testing: run Flask dev server (not for production)
+    # For local testing only - Render uses gunicorn
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
