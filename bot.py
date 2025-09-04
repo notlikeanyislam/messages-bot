@@ -372,3 +372,15 @@ set_webhook()
 if __name__ == "__main__":
     # For local testing only - Render uses gunicorn
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
+
+
+
+
+@bot.message_handler(func=lambda m: True, content_types=['text','photo','audio','document','sticker','video','voice',
+    'location','contact','video_note','animation'])
+def log_everything(message):
+    logger.info("GLOBAL LOGGER: got message from id=%s username=%s type=%s text=%s",
+                message.from_user.id,
+                message.from_user.username,
+                message.content_type,
+                (message.text[:80] if message.text else ""))
